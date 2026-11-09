@@ -1,4 +1,3 @@
-
 /* /var/www/podberimuzyku.ru_26/public/css/dashboard.css */
 
 :root {
@@ -886,7 +885,8 @@ a:focus-visible {
     gap: 12px;
 
     box-sizing: border-box;
-    width: 100%;
+    width: min(100%, 360px);
+    margin: 0 auto;
     min-height: 54px;
     padding: 14px 22px;
 
