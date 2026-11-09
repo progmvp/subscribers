@@ -61,7 +61,7 @@ function pmr_enqueue_dzsap_related_random() {
         'pmr-dzsap-related-random',
         get_stylesheet_directory_uri() . '/js/dzsap-related-random.js',
         array(),
-        '20261109',
+        '20261028',
         true
     );
 
@@ -78,7 +78,7 @@ function pmr_enqueue_return_url() {
         'pmr-return-url',
         get_stylesheet_directory_uri() . '/js/pmr-return-url.js',
         array(),
-        '20261102',
+        '202611091723',
         true
     );
 
