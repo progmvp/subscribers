@@ -124,10 +124,18 @@
 
         var link = event.target.closest('a[href]');
 
-        if (link) {
-            updateLink(link);
+        if (!link) {
+            return;
         }
 
-    }, true);
+        if (isLoginLink(link.href)) {
+            updateLoginLink(link);
+            event.preventDefault();
+            window.location.assign(link.href);
+            return;
+        }
 
+        updateLink(link);
+
+    }, true);
 })();
