@@ -1,10 +1,10 @@
 (function () {
     'use strict';
 
-    var LARAVEL_URL = 'https://lk.podberimuzyku.ru/member-subscribers/';
+    var LARAVEL_URL = 'https://lk.podberimuzyku.ru';
 
     /**
-     * Проверяем, ведёт ли ссылка на страницу оформления подписки.
+     * Проверяем ссылку на страницу оформления подписки.
      */
     function isSubscriptionLink(url) {
         try {
@@ -25,7 +25,25 @@
     }
 
     /**
-     * Формируем ссылку с адресом исходной страницы.
+     * Проверяем ссылку на вход в личный кабинет.
+     */
+    function isLoginLink(url) {
+        try {
+            var parsed = new URL(url, window.location.href);
+
+            return (
+                parsed.hostname === 'lk.podberimuzyku.ru' &&
+                /^\/login\/?$/.test(parsed.pathname)
+            );
+
+        } catch (error) {
+            return false;
+        }
+    }
+
+    /**
+     * Добавляем адрес исходной страницы
+     * к ссылке оформления подписки.
      */
     function updateSubscriptionLink(link) {
 
@@ -35,17 +53,46 @@
             return;
         }
 
-        var target = new URL(LARAVEL_URL);
+        var target = new URL(LARAVEL_URL + '/member-subscribers/');
 
         target.searchParams.set(
             'return_url',
             window.location.href
         );
 
-        link.setAttribute(
-            'href',
-            target.toString()
+        link.setAttribute('href', target.toString());
+    }
+
+    /**
+     * Добавляем адрес исходной страницы
+     * к ссылке входа в личный кабинет.
+     */
+    function updateLoginLink(link) {
+
+        var href = link.getAttribute('href');
+
+        if (!href || !isLoginLink(href)) {
+            return;
+        }
+
+        var target = new URL(LARAVEL_URL + '/login');
+
+        target.searchParams.set(
+            'return_url',
+            window.location.href
         );
+
+        link.setAttribute('href', target.toString());
+    }
+
+    /**
+     * Обрабатываем ссылку.
+     */
+    function updateLink(link) {
+
+        updateSubscriptionLink(link);
+        updateLoginLink(link);
+
     }
 
     /**
@@ -54,7 +101,7 @@
     function init() {
 
         document.querySelectorAll('a[href]').forEach(function (link) {
-            updateSubscriptionLink(link);
+            updateLink(link);
         });
 
     }
@@ -77,7 +124,7 @@
         var link = event.target.closest('a[href]');
 
         if (link) {
-            updateSubscriptionLink(link);
+            updateLink(link);
         }
 
     }, true);
