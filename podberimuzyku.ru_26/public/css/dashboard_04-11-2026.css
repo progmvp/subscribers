@@ -885,8 +885,8 @@ a:focus-visible {
     gap: 12px;
 
     box-sizing: border-box;
-    width: min(100%, 360px);
-    margin: 0 auto;
+    width: 100%;
+    margin: 0;;
     min-height: 54px;
     padding: 14px 22px;
 
@@ -975,4 +975,3 @@ a:focus-visible {
         padding: 13px 16px;
     }
 }
-
