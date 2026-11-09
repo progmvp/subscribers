@@ -83,6 +83,7 @@
         );
 
         link.setAttribute('href', target.toString());
+        link.setAttribute('target', '_self');
     }
 
     /**
