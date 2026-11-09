@@ -14,13 +14,64 @@ class AuthController extends Controller
     /**
      * Форма входа.
      */
-    public function showLogin()
+    public function showLogin(Request $request)
     {
+        /*
+         * Сохраняем исходную страницу WordPress,
+         * если она передана в параметре return_url.
+         */
+        if ($request->query->has('return_url')) {
+            $returnUrl = $request->query('return_url');
+
+            if ($this->isAllowedReturnUrl($returnUrl)) {
+                session([
+                    'pmr_sso_return_url' => $returnUrl,
+                ]);
+            } else {
+                session()->forget('pmr_sso_return_url');
+            }
+        }
+
         if (Auth::check()) {
             return redirect()->route('lk.dashboard');
         }
 
         return view('auth.login');
+    }
+
+    /**
+     * Проверка адреса возврата.
+     * Разрешены только HTTPS-адреса основного сайта.
+     */
+    private function isAllowedReturnUrl($url): bool
+    {
+        if (
+            !is_string($url)
+            || $url === ''
+            || strlen($url) > 2048
+            || !filter_var($url, FILTER_VALIDATE_URL)
+        ) {
+            return false;
+        }
+
+        $parts = parse_url($url);
+
+        if (!$parts) {
+            return false;
+        }
+
+        $scheme = strtolower($parts['scheme'] ?? '');
+        $host = strtolower($parts['host'] ?? '');
+        $port = $parts['port'] ?? null;
+
+        return $scheme === 'https'
+            && in_array($host, [
+                'podberimuzyku.ru',
+                'www.podberimuzyku.ru',
+            ], true)
+            && ($port === null || $port === 443)
+            && !isset($parts['user'])
+            && !isset($parts['pass']);
     }
 
     /**
@@ -233,6 +284,7 @@ class AuthController extends Controller
 
         /*
          * Удаляем данные одноразового кода.
+         * Адрес возврата WordPress сохраняем.
          */
         session()->forget([
             'login_otp_user_id',
@@ -274,7 +326,6 @@ class AuthController extends Controller
                 ]);
         }
 
-
         $plans = DB::table('plans')
             ->where('is_active', 1)
             ->orderBy('id')
@@ -284,7 +335,6 @@ class AuthController extends Controller
             'user' => $user,
             'plans' => $plans,
         ]);
-
     }
 
     /**
