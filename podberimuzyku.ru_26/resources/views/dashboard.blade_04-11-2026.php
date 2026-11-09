@@ -1,4 +1,3 @@
-
 {{-- /var/www/podberimuzyku.ru_26/resources/views/dashboard.blade.php --}}
 <!DOCTYPE html>
 <html lang="ru">
@@ -266,7 +265,7 @@
                     </div>
                 @endif
 
-                <form method="POST" action="{{ route('pmr.sso.create') }}">
+                <form method="POST" action="{{ route('pmr.sso.create') }}" target="_blank" class="pmr-sso-form">
                     @csrf
 
                     <button class="pm-button" type="submit">
