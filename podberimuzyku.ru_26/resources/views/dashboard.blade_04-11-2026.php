@@ -238,13 +238,14 @@
 
 
                 </div>
-                    <div class="pm-conditions">
-                        <h2>Что такое «MBT»?</h2>
-                        <p class="pm-conditions-text">
-                            <strong>MBT</strong> — это MonoBit, внутренняя цифровая единица доступа к функциям сервиса. (<strong>1 MBT = 1 ₽</strong>)
-                        </p>
-                    </div>
-                </div>                
+
+                <div class="pm-conditions">
+                    <h2>Что такое «MBT»?</h2>
+                    <p class="pm-conditions-text">
+                        <strong>MBT</strong> — это MonoBit, внутренняя цифровая единица доступа к функциям сервиса. (<strong>1 MBT = 1 ₽</strong>)
+                    </p>
+                </div>
+
             </section>
 
             <section class="payment-section">
