@@ -34,6 +34,43 @@ add_action('rest_api_init', function () {
 });
 
 
+
+/**
+ * VK Callback API требует обычный текст,
+ * а WordPress REST API по умолчанию кодирует строки в JSON.
+ *
+ * Перехватываем ответы только нашего VK endpoint.
+ */
+add_filter('rest_pre_serve_request', function (
+    $served,
+    $result,
+    $request,
+    $server
+) {
+
+    if ($request->get_route() !== '/pmr/v1/vk-callback') {
+        return $served;
+    }
+
+    if (!($result instanceof WP_REST_Response)) {
+        return $served;
+    }
+
+    $body = $result->get_data();
+
+    if (!is_string($body)) {
+        return $served;
+    }
+
+    header('Content-Type: text/plain; charset=utf-8');
+
+    echo $body;
+
+    return true;
+
+}, 10, 4);
+
+
 /*
 |--------------------------------------------------------------------------
 | Общие функции
