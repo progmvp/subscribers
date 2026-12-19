@@ -549,15 +549,41 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
 
     $result = pmr_messenger_vk_send_pdf($peer_id);
 
+
     if (is_wp_error($result)) {
-        pmr_messenger_log('vk_document_send_error', [
+
+        $error_data = $result->get_error_data();
+
+        $log_data = [
             'result' => 'error',
             'code'   => $result->get_error_code(),
             'error'  => $result->get_error_message(),
-        ]);
+        ];
+
+        if (is_array($error_data)) {
+
+            if (!empty($error_data['method'])) {
+                $log_data['method'] = $error_data['method'];
+            }
+
+            if (!empty($error_data['stage'])) {
+                $log_data['stage'] = $error_data['stage'];
+            }
+
+            if (isset($error_data['vk_error_code'])) {
+                $log_data['vk_error_code'] =
+                    $error_data['vk_error_code'];
+            }
+        }
+
+        pmr_messenger_log(
+            'vk_document_send_error',
+            $log_data
+        );
 
         return new WP_REST_Response('ok', 200);
     }
+
 
     pmr_messenger_log('vk_document_sent', [
         'result' => 'sent',
