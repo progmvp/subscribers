@@ -1,3 +1,4 @@
+
 <?php
 /**
  * Выдача PDF-прайса через ВКонтакте и Telegram.
@@ -32,7 +33,6 @@ add_action('rest_api_init', function () {
     ]);
 
 });
-
 
 
 /**
@@ -216,7 +216,7 @@ function pmr_messenger_rate_limit($platform, $user_id) {
 */
 
 /**
- * POST-запрос к VK API.
+ * POST-запрос к VK API с подробной диагностикой.
  */
 function pmr_messenger_vk_api($method, $params = []) {
 
@@ -226,9 +226,18 @@ function pmr_messenger_vk_api($method, $params = []) {
     ) {
         return new WP_Error(
             'vk_token_missing',
-            'Не настроен ключ доступа VK.'
+            'Не настроен ключ доступа VK.',
+            [
+                'method' => $method,
+            ]
         );
     }
+
+    // Фиксируем начало вызова, не записывая параметры и токен.
+    pmr_messenger_log('vk_api_call_started', [
+        'result' => 'started',
+        'method' => $method,
+    ]);
 
     $params['access_token'] = PMR_VK_ACCESS_TOKEN;
     $params['v'] = '5.199';
@@ -242,32 +251,102 @@ function pmr_messenger_vk_api($method, $params = []) {
     );
 
     if (is_wp_error($response)) {
-        return $response;
+
+        pmr_messenger_log('vk_api_call_error', [
+            'result' => 'error',
+            'method' => $method,
+            'stage'  => 'http',
+            'error'  => $response->get_error_message(),
+        ]);
+
+        return new WP_Error(
+            'vk_transport_error',
+            $response->get_error_message(),
+            [
+                'method' => $method,
+                'stage'  => 'http',
+            ]
+        );
     }
 
-    $body = json_decode(wp_remote_retrieve_body($response), true);
+    $body = json_decode(
+        wp_remote_retrieve_body($response),
+        true
+    );
 
     if (!is_array($body)) {
+
+        pmr_messenger_log('vk_api_call_error', [
+            'result' => 'error',
+            'method' => $method,
+            'stage'  => 'response',
+            'error'  => 'Некорректный ответ VK.',
+        ]);
+
         return new WP_Error(
             'vk_invalid_response',
-            'VK вернул некорректный ответ.'
+            'VK вернул некорректный ответ.',
+            [
+                'method' => $method,
+                'stage'  => 'response',
+            ]
         );
     }
 
     if (isset($body['error'])) {
+
+        $vk_error = $body['error'];
+
+        $error_code = isset($vk_error['error_code'])
+            ? (int) $vk_error['error_code']
+            : 0;
+
+        $error_message = $vk_error['error_msg']
+            ?? 'Ошибка VK API.';
+
+        pmr_messenger_log('vk_api_call_error', [
+            'result'        => 'error',
+            'method'        => $method,
+            'stage'         => 'vk_api',
+            'vk_error_code' => $error_code,
+            'error'         => $error_message,
+        ]);
+
         return new WP_Error(
             'vk_api_error',
-            $body['error']['error_msg'] ?? 'Ошибка VK API.',
-            $body['error']
+            $error_message,
+            [
+                'method'        => $method,
+                'stage'         => 'vk_api',
+                'vk_error_code' => $error_code,
+                'vk_error_msg'  => $error_message,
+            ]
         );
     }
 
     if (!isset($body['response'])) {
+
+        pmr_messenger_log('vk_api_call_error', [
+            'result' => 'error',
+            'method' => $method,
+            'stage'  => 'response',
+            'error'  => 'VK не вернул ожидаемый результат.',
+        ]);
+
         return new WP_Error(
             'vk_empty_response',
-            'VK не вернул ожидаемый результат.'
+            'VK не вернул ожидаемый результат.',
+            [
+                'method' => $method,
+                'stage'  => 'response',
+            ]
         );
     }
+
+    pmr_messenger_log('vk_api_call_success', [
+        'result' => 'success',
+        'method' => $method,
+    ]);
 
     return $body['response'];
 }
@@ -549,7 +628,6 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
 
     $result = pmr_messenger_vk_send_pdf($peer_id);
 
-
     if (is_wp_error($result)) {
 
         $error_data = $result->get_error_data();
@@ -583,7 +661,6 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
 
         return new WP_REST_Response('ok', 200);
     }
-
 
     pmr_messenger_log('vk_document_sent', [
         'result' => 'sent',
