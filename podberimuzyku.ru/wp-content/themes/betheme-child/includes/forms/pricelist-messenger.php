@@ -1,0 +1,815 @@
+<?php
+/**
+ * Выдача PDF-прайса через ВКонтакте и Telegram.
+ *
+ * REST endpoints:
+ * /wp-json/pmr/v1/vk-callback
+ * /wp-json/pmr/v1/telegram-webhook
+ */
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+/*
+|--------------------------------------------------------------------------
+| Регистрация REST API
+|--------------------------------------------------------------------------
+*/
+
+add_action('rest_api_init', function () {
+
+    register_rest_route('pmr/v1', '/vk-callback', [
+        'methods'             => 'POST',
+        'callback'            => 'pmr_messenger_vk_callback',
+        'permission_callback' => '__return_true',
+    ]);
+
+    register_rest_route('pmr/v1', '/telegram-webhook', [
+        'methods'             => 'POST',
+        'callback'            => 'pmr_messenger_telegram_callback',
+        'permission_callback' => '__return_true',
+    ]);
+
+});
+
+
+/*
+|--------------------------------------------------------------------------
+| Общие функции
+|--------------------------------------------------------------------------
+*/
+
+/**
+ * Запись события в существующий журнал прайс-листа.
+ */
+function pmr_messenger_log($event, $details = []) {
+
+    if (function_exists('pmr_pricelist_log_event')) {
+        pmr_pricelist_log_event($event, $details);
+    }
+}
+
+
+/**
+ * Получение PDF.
+ */
+function pmr_messenger_get_pdf() {
+
+    if (!function_exists('pmr_pricelist_get_pdf_path')) {
+        pmr_messenger_log('messenger_pdf_function_missing', [
+            'result' => 'error',
+        ]);
+
+        return new WP_Error(
+            'messenger_pdf_function_missing',
+            'Функция поиска PDF недоступна.'
+        );
+    }
+
+    $file = pmr_pricelist_get_pdf_path();
+
+    if (is_wp_error($file)) {
+        pmr_messenger_log('messenger_pdf_unavailable', [
+            'result' => 'error',
+            'code'   => $file->get_error_code(),
+            'error'  => $file->get_error_message(),
+        ]);
+
+        return $file;
+    }
+
+    $size = filesize($file);
+
+    if ($size === false || $size <= 0 || $size > 50 * 1024 * 1024) {
+        pmr_messenger_log('messenger_pdf_invalid_size', [
+            'result' => 'error',
+            'size'   => $size,
+        ]);
+
+        return new WP_Error(
+            'messenger_pdf_invalid_size',
+            'Размер PDF недопустим.'
+        );
+    }
+
+    return $file;
+}
+
+
+/**
+ * Нормализация команды.
+ */
+function pmr_messenger_normalize_command($text) {
+
+    $text = trim((string) $text);
+
+    if (function_exists('mb_strtoupper')) {
+        $text = mb_strtoupper($text, 'UTF-8');
+    } else {
+        $text = strtoupper($text);
+    }
+
+    return $text;
+}
+
+
+/**
+ * Проверка команды запроса прайса.
+ */
+function pmr_messenger_is_price_command($text) {
+
+    $text = pmr_messenger_normalize_command($text);
+
+    return in_array($text, [
+        'ПРАЙС',
+        '/PRICE',
+        '/PRICE@PMPRICELISTBOT',
+    ], true);
+}
+
+
+/**
+ * Уникальный ключ для защиты от повторной обработки.
+ */
+function pmr_messenger_dedup_key($platform, $identifier) {
+
+    return 'pmr_msg_' . md5($platform . '|' . $identifier);
+}
+
+
+/**
+ * Проверка и установка блокировки повторной обработки.
+ */
+function pmr_messenger_lock($platform, $identifier) {
+
+    $key = pmr_messenger_dedup_key($platform, $identifier);
+
+    if (get_transient($key)) {
+        return false;
+    }
+
+    set_transient($key, 1, DAY_IN_SECONDS);
+
+    return true;
+}
+
+
+/**
+ * Ограничение частоты запросов от одного пользователя.
+ */
+function pmr_messenger_rate_limit($platform, $user_id) {
+
+    $key = 'pmr_rate_' . md5($platform . '|' . $user_id);
+
+    if (get_transient($key)) {
+        return false;
+    }
+
+    set_transient($key, 1, 60);
+
+    return true;
+}
+
+
+/*
+|--------------------------------------------------------------------------
+| HTTP и загрузка файлов
+|--------------------------------------------------------------------------
+*/
+
+/**
+ * POST-запрос к VK API.
+ */
+function pmr_messenger_vk_api($method, $params = []) {
+
+    if (
+        !defined('PMR_VK_ACCESS_TOKEN') ||
+        !PMR_VK_ACCESS_TOKEN
+    ) {
+        return new WP_Error(
+            'vk_token_missing',
+            'Не настроен ключ доступа VK.'
+        );
+    }
+
+    $params['access_token'] = PMR_VK_ACCESS_TOKEN;
+    $params['v'] = '5.199';
+
+    $response = wp_remote_post(
+        'https://api.vk.com/method/' . $method,
+        [
+            'timeout' => 30,
+            'body'    => $params,
+        ]
+    );
+
+    if (is_wp_error($response)) {
+        return $response;
+    }
+
+    $body = json_decode(wp_remote_retrieve_body($response), true);
+
+    if (!is_array($body)) {
+        return new WP_Error(
+            'vk_invalid_response',
+            'VK вернул некорректный ответ.'
+        );
+    }
+
+    if (isset($body['error'])) {
+        return new WP_Error(
+            'vk_api_error',
+            $body['error']['error_msg'] ?? 'Ошибка VK API.',
+            $body['error']
+        );
+    }
+
+    if (!isset($body['response'])) {
+        return new WP_Error(
+            'vk_empty_response',
+            'VK не вернул ожидаемый результат.'
+        );
+    }
+
+    return $body['response'];
+}
+
+
+/**
+ * Загрузка файла через multipart/form-data.
+ *
+ * Используется для VK и Telegram.
+ */
+function pmr_messenger_upload_file($url, $field_name, $file_path) {
+
+    if (!function_exists('curl_init') || !function_exists('curl_file_create')) {
+        return new WP_Error(
+            'curl_unavailable',
+            'На сервере недоступно расширение PHP cURL.'
+        );
+    }
+
+    if (!is_readable($file_path)) {
+        return new WP_Error(
+            'file_unreadable',
+            'PDF недоступен для чтения.'
+        );
+    }
+
+    $mime = 'application/pdf';
+
+    $curl_file = curl_file_create(
+        $file_path,
+        $mime,
+        basename($file_path)
+    );
+
+    $curl = curl_init($url);
+
+    curl_setopt_array($curl, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => [
+            $field_name => $curl_file,
+        ],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 15,
+        CURLOPT_TIMEOUT        => 60,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+    ]);
+
+    $response = curl_exec($curl);
+    $http_code = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    $error = curl_error($curl);
+
+    curl_close($curl);
+
+    if ($response === false || $http_code < 200 || $http_code >= 300) {
+        return new WP_Error(
+            'file_upload_failed',
+            'Ошибка загрузки файла.',
+            [
+                'http_code' => $http_code,
+                'error'     => $error,
+            ]
+        );
+    }
+
+    $decoded = json_decode($response, true);
+
+    if (!is_array($decoded)) {
+        return new WP_Error(
+            'file_upload_invalid_response',
+            'Сервер загрузки вернул некорректный ответ.'
+        );
+    }
+
+    return $decoded;
+}
+
+
+/*
+|--------------------------------------------------------------------------
+| ВКонтакте
+|--------------------------------------------------------------------------
+*/
+
+/**
+ * Отправка PDF пользователю VK.
+ */
+function pmr_messenger_vk_send_pdf($peer_id) {
+
+    $file = pmr_messenger_get_pdf();
+
+    if (is_wp_error($file)) {
+        return $file;
+    }
+
+    // 1. Получаем адрес загрузки документа.
+    $upload_server = pmr_messenger_vk_api(
+        'docs.getMessagesUploadServer',
+        [
+            'peer_id' => (int) $peer_id,
+            'type'    => 'doc',
+        ]
+    );
+
+    if (is_wp_error($upload_server)) {
+        return $upload_server;
+    }
+
+    if (empty($upload_server['upload_url'])) {
+        return new WP_Error(
+            'vk_upload_url_missing',
+            'VK не вернул адрес загрузки документа.'
+        );
+    }
+
+    // 2. Загружаем PDF.
+    $upload = pmr_messenger_upload_file(
+        $upload_server['upload_url'],
+        'file',
+        $file
+    );
+
+    if (is_wp_error($upload)) {
+        return $upload;
+    }
+
+    if (empty($upload['file'])) {
+        return new WP_Error(
+            'vk_upload_file_missing',
+            'VK не подтвердил загрузку документа.'
+        );
+    }
+
+    // 3. Сохраняем документ в VK.
+    $saved = pmr_messenger_vk_api(
+        'docs.save',
+        [
+            'file'  => $upload['file'],
+            'title' => 'Прайс-лист PODBERIMUZYKU.RU',
+        ]
+    );
+
+    if (is_wp_error($saved)) {
+        return $saved;
+    }
+
+    if (empty($saved[0]['owner_id']) || empty($saved[0]['id'])) {
+        return new WP_Error(
+            'vk_document_save_failed',
+            'VK не вернул идентификатор документа.'
+        );
+    }
+
+    $attachment = 'doc'
+        . $saved[0]['owner_id']
+        . '_'
+        . $saved[0]['id'];
+
+    // 4. Отправляем документ в личные сообщения.
+    $sent = pmr_messenger_vk_api(
+        'messages.send',
+        [
+            'peer_id'      => (int) $peer_id,
+            'random_id'    => random_int(1, 2147483647),
+            'message'      => 'Прайс-лист проекта PODBERIMUZYKU.RU находится во вложении.',
+            'attachment'   => $attachment,
+        ]
+    );
+
+    if (is_wp_error($sent)) {
+        return $sent;
+    }
+
+    return true;
+}
+
+
+/**
+ * Callback API VK.
+ */
+function pmr_messenger_vk_callback(WP_REST_Request $request) {
+
+    if (
+        !defined('PMR_VK_GROUP_ID') ||
+        !defined('PMR_VK_CALLBACK_SECRET') ||
+        !defined('PMR_VK_CONFIRMATION')
+    ) {
+        return new WP_REST_Response('Configuration error', 500);
+    }
+
+    $data = $request->get_json_params();
+
+    if (!is_array($data)) {
+        return new WP_REST_Response('Invalid JSON', 400);
+    }
+
+    // Проверяем сообщество.
+    if ((int) ($data['group_id'] ?? 0) !== (int) PMR_VK_GROUP_ID) {
+        return new WP_REST_Response('Forbidden', 403);
+    }
+
+    // Проверяем секрет Callback API.
+    if (
+        !isset($data['secret']) ||
+        !hash_equals(
+            (string) PMR_VK_CALLBACK_SECRET,
+            (string) $data['secret']
+        )
+    ) {
+        pmr_messenger_log('vk_invalid_secret', [
+            'result' => 'rejected',
+        ]);
+
+        return new WP_REST_Response('Forbidden', 403);
+    }
+
+    $type = $data['type'] ?? '';
+
+    // Подтверждение адреса Callback API.
+    if ($type === 'confirmation') {
+        return new WP_REST_Response(
+            (string) PMR_VK_CONFIRMATION,
+            200,
+            ['Content-Type' => 'text/plain; charset=utf-8']
+        );
+    }
+
+    // Остальные события нам не нужны.
+    if ($type !== 'message_new') {
+        return new WP_REST_Response(
+            'ok',
+            200,
+            ['Content-Type' => 'text/plain; charset=utf-8']
+        );
+    }
+
+    $message = $data['object']['message'] ?? [];
+
+    if (!is_array($message)) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    // Только входящие сообщения от пользователей.
+    $from_id = (int) ($message['from_id'] ?? 0);
+    $peer_id = (int) ($message['peer_id'] ?? 0);
+    $out = (int) ($message['out'] ?? 0);
+    $text = (string) ($message['text'] ?? '');
+
+    if ($from_id <= 0 || $peer_id <= 0 || $out !== 0) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    // Реагируем только на точную команду.
+    if (!pmr_messenger_is_price_command($text)) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    $message_id = (int) ($message['id'] ?? 0);
+
+    $identifier = $message_id > 0
+        ? $from_id . '_' . $message_id
+        : $from_id . '_' . md5($text);
+
+    if (!pmr_messenger_lock('vk', $identifier)) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    if (!pmr_messenger_rate_limit('vk', $from_id)) {
+        pmr_messenger_log('vk_rate_limited', [
+            'result' => 'rejected',
+        ]);
+
+        return new WP_REST_Response('ok', 200);
+    }
+
+    pmr_messenger_log('vk_price_command_received', [
+        'result' => 'processing',
+    ]);
+
+    $result = pmr_messenger_vk_send_pdf($peer_id);
+
+    if (is_wp_error($result)) {
+        pmr_messenger_log('vk_document_send_error', [
+            'result' => 'error',
+            'code'   => $result->get_error_code(),
+            'error'  => $result->get_error_message(),
+        ]);
+
+        return new WP_REST_Response('ok', 200);
+    }
+
+    pmr_messenger_log('vk_document_sent', [
+        'result' => 'sent',
+    ]);
+
+    return new WP_REST_Response(
+        'ok',
+        200,
+        ['Content-Type' => 'text/plain; charset=utf-8']
+    );
+}
+
+
+/*
+|--------------------------------------------------------------------------
+| Telegram
+|--------------------------------------------------------------------------
+*/
+
+/**
+ * Запрос к Telegram Bot API.
+ */
+function pmr_messenger_telegram_api($method, $params = []) {
+
+    if (
+        !defined('PMR_TELEGRAM_BOT_TOKEN') ||
+        !PMR_TELEGRAM_BOT_TOKEN
+    ) {
+        return new WP_Error(
+            'telegram_token_missing',
+            'Не настроен токен Telegram.'
+        );
+    }
+
+    $url = 'https://api.telegram.org/bot'
+        . PMR_TELEGRAM_BOT_TOKEN
+        . '/'
+        . $method;
+
+    $response = wp_remote_post(
+        $url,
+        [
+            'timeout' => 30,
+            'body'    => $params,
+        ]
+    );
+
+    if (is_wp_error($response)) {
+        return $response;
+    }
+
+    $body = json_decode(wp_remote_retrieve_body($response), true);
+
+    if (!is_array($body) || empty($body['ok'])) {
+        return new WP_Error(
+            'telegram_api_error',
+            $body['description'] ?? 'Ошибка Telegram API.'
+        );
+    }
+
+    return $body['result'] ?? true;
+}
+
+
+/**
+ * Отправка PDF пользователю Telegram.
+ */
+function pmr_messenger_telegram_send_pdf($chat_id) {
+
+    $file = pmr_messenger_get_pdf();
+
+    if (is_wp_error($file)) {
+        return $file;
+    }
+
+    if (!defined('PMR_TELEGRAM_BOT_TOKEN')) {
+        return new WP_Error(
+            'telegram_token_missing',
+            'Не настроен токен Telegram.'
+        );
+    }
+
+    $url = 'https://api.telegram.org/bot'
+        . PMR_TELEGRAM_BOT_TOKEN
+        . '/sendDocument';
+
+    $response = pmr_messenger_upload_file(
+        $url,
+        'document',
+        $file
+    );
+
+    /*
+     * Для Telegram при multipart-запросе
+     * chat_id также должен передаваться.
+     *
+     * Отправка выполняется отдельной функцией ниже,
+     * поскольку загрузчику нужны дополнительные поля.
+     */
+
+    return $response;
+}
+
+
+/**
+ * Отправка документа в Telegram через multipart/form-data.
+ */
+function pmr_messenger_telegram_upload_document($chat_id, $file) {
+
+    if (!function_exists('curl_init') || !function_exists('curl_file_create')) {
+        return new WP_Error(
+            'curl_unavailable',
+            'На сервере недоступно расширение PHP cURL.'
+        );
+    }
+
+    $url = 'https://api.telegram.org/bot'
+        . PMR_TELEGRAM_BOT_TOKEN
+        . '/sendDocument';
+
+    $curl_file = curl_file_create(
+        $file,
+        'application/pdf',
+        basename($file)
+    );
+
+    $curl = curl_init($url);
+
+    curl_setopt_array($curl, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => [
+            'chat_id'  => (string) $chat_id,
+            'document' => $curl_file,
+            'caption'  => 'Прайс-лист проекта PODBERIMUZYKU.RU',
+        ],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 15,
+        CURLOPT_TIMEOUT        => 60,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+    ]);
+
+    $response = curl_exec($curl);
+    $http_code = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    $error = curl_error($curl);
+
+    curl_close($curl);
+
+    if ($response === false || $http_code < 200 || $http_code >= 300) {
+        return new WP_Error(
+            'telegram_upload_failed',
+            'Не удалось загрузить документ в Telegram.',
+            [
+                'http_code' => $http_code,
+                'error'     => $error,
+            ]
+        );
+    }
+
+    $body = json_decode($response, true);
+
+    if (!is_array($body) || empty($body['ok'])) {
+        return new WP_Error(
+            'telegram_api_error',
+            $body['description'] ?? 'Telegram не принял документ.'
+        );
+    }
+
+    return $body['result'] ?? true;
+}
+
+
+/**
+ * Webhook Telegram.
+ */
+function pmr_messenger_telegram_callback(WP_REST_Request $request) {
+
+    if (
+        !defined('PMR_TELEGRAM_BOT_TOKEN') ||
+        !defined('PMR_TELEGRAM_WEBHOOK_SECRET')
+    ) {
+        return new WP_REST_Response('Configuration error', 500);
+    }
+
+    // Проверяем секретный заголовок Telegram.
+    $received_secret = $request->get_header(
+        'x-telegram-bot-api-secret-token'
+    );
+
+    if (
+        !$received_secret ||
+        !hash_equals(
+            (string) PMR_TELEGRAM_WEBHOOK_SECRET,
+            (string) $received_secret
+        )
+    ) {
+        pmr_messenger_log('telegram_invalid_secret', [
+            'result' => 'rejected',
+        ]);
+
+        return new WP_REST_Response('Forbidden', 403);
+    }
+
+    $update = $request->get_json_params();
+
+    if (!is_array($update)) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    $message = $update['message'] ?? [];
+
+    if (!is_array($message)) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    // Только обычные входящие текстовые сообщения.
+    $chat = $message['chat'] ?? [];
+
+    if (
+        !is_array($chat) ||
+        ($chat['type'] ?? '') !== 'private'
+    ) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    $chat_id = $chat['id'] ?? 0;
+    $from_id = $message['from']['id'] ?? 0;
+    $text = (string) ($message['text'] ?? '');
+
+    if (!$chat_id || !$from_id) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    if (!pmr_messenger_is_price_command($text)) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    $update_id = (string) ($update['update_id'] ?? '');
+
+    if ($update_id === '') {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    if (!pmr_messenger_lock('telegram', $update_id)) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    if (!pmr_messenger_rate_limit('telegram', $from_id)) {
+        pmr_messenger_log('telegram_rate_limited', [
+            'result' => 'rejected',
+        ]);
+
+        return new WP_REST_Response('ok', 200);
+    }
+
+    pmr_messenger_log('telegram_price_command_received', [
+        'result' => 'processing',
+    ]);
+
+    $file = pmr_messenger_get_pdf();
+
+    if (is_wp_error($file)) {
+        pmr_messenger_log('telegram_document_send_error', [
+            'result' => 'error',
+            'code'   => $file->get_error_code(),
+            'error'  => $file->get_error_message(),
+        ]);
+
+        return new WP_REST_Response('ok', 200);
+    }
+
+    $result = pmr_messenger_telegram_upload_document(
+        $chat_id,
+        $file
+    );
+
+    if (is_wp_error($result)) {
+        pmr_messenger_log('telegram_document_send_error', [
+            'result' => 'error',
+            'code'   => $result->get_error_code(),
+            'error'  => $result->get_error_message(),
+        ]);
+
+        return new WP_REST_Response('ok', 200);
+    }
+
+    pmr_messenger_log('telegram_document_sent', [
+        'result' => 'sent',
+    ]);
+
+    return new WP_REST_Response('ok', 200);
+}
