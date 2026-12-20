@@ -88,7 +88,7 @@ function pmr_messenger_log($event, $details = []) {
 
 
 /**
- * Получение PDF.
+ * Получение основного PDF для Telegram.
  */
 function pmr_messenger_get_pdf() {
 
@@ -130,6 +130,195 @@ function pmr_messenger_get_pdf() {
     }
 
     return $file;
+}
+
+
+/**
+ * Выбирает PDF для VK:
+ * 1. Основной файл в каталоге сайта.
+ * 2. Резервный файл по короткой ссылке VK.
+ *
+ * Возвращает путь, источник и признак временного файла.
+ */
+function pmr_messenger_get_vk_pdf() {
+
+    $fallback_url = 'https://vk.ru/s/v1/doc/71AXlDPTQYiHUPDDoVABKYYfLgAwPRqJZvgJxQDZy6ZwxlrMw-w';
+
+    $fallback_reason = '';
+
+    // Сначала проверяем основной PDF на сервере.
+    if (function_exists('pmr_pricelist_get_pdf_path')) {
+
+        $local = pmr_pricelist_get_pdf_path();
+
+        if (!is_wp_error($local)) {
+
+            $size = filesize($local);
+
+            if (
+                $size !== false &&
+                $size > 0 &&
+                $size <= 50 * 1024 * 1024
+            ) {
+
+                pmr_messenger_log('vk_pdf_source_selected', [
+                    'result'    => 'success',
+                    'source'    => 'server_directory',
+                    'file_name' => basename($local),
+                    'file_size' => $size,
+                ]);
+
+                return [
+                    'path'      => $local,
+                    'source'    => 'server_directory',
+                    'temporary' => false,
+                ];
+            }
+
+            $fallback_reason = 'local_pdf_invalid_size';
+
+            pmr_messenger_log('vk_pdf_primary_unavailable', [
+                'result'    => 'fallback',
+                'reason'    => $fallback_reason,
+                'file_name' => basename($local),
+                'file_size' => $size,
+            ]);
+
+        } else {
+
+            $fallback_reason = $local->get_error_code();
+
+            pmr_messenger_log('vk_pdf_primary_unavailable', [
+                'result' => 'fallback',
+                'reason' => $fallback_reason,
+                'error'  => $local->get_error_message(),
+            ]);
+        }
+
+    } else {
+
+        $fallback_reason = 'pdf_function_missing';
+
+        pmr_messenger_log('vk_pdf_primary_unavailable', [
+            'result' => 'fallback',
+            'reason' => $fallback_reason,
+        ]);
+    }
+
+    // Основного файла нет или он некорректен.
+    // Загружаем резервный PDF по короткой ссылке VK.
+    $response = wp_remote_get($fallback_url, [
+        'timeout'             => 45,
+        'redirection'         => 5,
+        'limit_response_size' => 50 * 1024 * 1024 + 1,
+        'headers'             => [
+            'Accept' => 'application/pdf,application/octet-stream;q=0.9,*/*;q=0.1',
+        ],
+    ]);
+
+    if (is_wp_error($response)) {
+
+        pmr_messenger_log('vk_pdf_fallback_download_error', [
+            'result' => 'error',
+            'source' => 'vk_short_link',
+            'reason' => $fallback_reason,
+            'error'  => $response->get_error_message(),
+        ]);
+
+        return new WP_Error(
+            'vk_pdf_fallback_download_failed',
+            'Не удалось скачать резервный PDF из VK.'
+        );
+    }
+
+    $http = (int) wp_remote_retrieve_response_code($response);
+
+    $content_type = (string) wp_remote_retrieve_header(
+        $response,
+        'content-type'
+    );
+
+    $body = wp_remote_retrieve_body($response);
+
+    $size = is_string($body) ? strlen($body) : 0;
+
+    // Проверяем HTTP-ответ, размер и сигнатуру настоящего PDF.
+    if (
+        $http !== 200 ||
+        $size < 5 ||
+        substr($body, 0, 5) !== '%PDF-' ||
+        $size > 50 * 1024 * 1024
+    ) {
+
+        pmr_messenger_log('vk_pdf_fallback_invalid', [
+            'result'       => 'error',
+            'source'       => 'vk_short_link',
+            'reason'       => $fallback_reason,
+            'http_code'    => $http,
+            'content_type' => $content_type,
+            'file_size'    => $size,
+        ]);
+
+        return new WP_Error(
+            'vk_pdf_fallback_invalid',
+            'Резервная ссылка VK не вернула корректный PDF.'
+        );
+    }
+
+    // Создаём временный файл.
+    $temp = wp_tempnam('pmr-vk-pricelist');
+
+    if (!$temp) {
+        return new WP_Error(
+            'vk_pdf_temp_file_failed',
+            'Не удалось создать временный PDF-файл.'
+        );
+    }
+
+    $pdf = $temp . '.pdf';
+
+    if (!@rename($temp, $pdf)) {
+
+        @unlink($temp);
+
+        return new WP_Error(
+            'vk_pdf_temp_file_failed',
+            'Не удалось подготовить временный PDF-файл.'
+        );
+    }
+
+    $written = file_put_contents($pdf, $body, LOCK_EX);
+
+    if ($written === false || $written !== $size) {
+
+        @unlink($pdf);
+
+        pmr_messenger_log('vk_pdf_fallback_save_error', [
+            'result'    => 'error',
+            'source'    => 'vk_short_link',
+            'file_size' => $size,
+        ]);
+
+        return new WP_Error(
+            'vk_pdf_temp_write_failed',
+            'Не удалось сохранить резервный PDF.'
+        );
+    }
+
+    pmr_messenger_log('vk_pdf_source_selected', [
+        'result'    => 'success',
+        'source'    => 'vk_short_link',
+        'reason'    => $fallback_reason,
+        'file_name' => 'vk-pricelist-fallback.pdf',
+        'file_size' => $written,
+        'http_code' => $http,
+    ]);
+
+    return [
+        'path'      => $pdf,
+        'source'    => 'vk_short_link',
+        'temporary' => true,
+    ];
 }
 
 
@@ -232,7 +421,6 @@ function pmr_messenger_vk_api($method, $params = []) {
         );
     }
 
-    // Фиксируем начало вызова, не записывая параметры и токен.
     pmr_messenger_log('vk_api_call_started', [
         'result' => 'started',
         'method' => $method,
@@ -402,12 +590,12 @@ function pmr_messenger_upload_file($url, $field_name, $file_path) {
 
     curl_close($curl);
 
-    // Сохраняем короткий фрагмент ответа для диагностики.
-    // URL загрузки и токены в журнал не записываются.
     $response_excerpt = '';
 
     if (is_string($response) && $response !== '') {
+
         $response_excerpt = substr($response, 0, 1000);
+
         $response_excerpt = preg_replace(
             '/[\x00-\x08\x0B\x0C\x0E-\x1F]/',
             '',
@@ -415,7 +603,11 @@ function pmr_messenger_upload_file($url, $field_name, $file_path) {
         );
     }
 
-    if ($response === false || $http_code < 200 || $http_code >= 300) {
+    if (
+        $response === false ||
+        $http_code < 200 ||
+        $http_code >= 300
+    ) {
         return new WP_Error(
             'file_upload_failed',
             'Ошибка загрузки файла.',
@@ -461,89 +653,147 @@ function pmr_messenger_upload_file($url, $field_name, $file_path) {
  */
 function pmr_messenger_vk_send_pdf($peer_id) {
 
-    $file = pmr_messenger_get_pdf();
+    $pdf = pmr_messenger_get_vk_pdf();
 
-    if (is_wp_error($file)) {
-        return $file;
+    if (is_wp_error($pdf)) {
+        return $pdf;
     }
 
-    // 1. Получаем адрес загрузки документа.
-    $upload_server = pmr_messenger_vk_api(
-        'docs.getMessagesUploadServer',
-        [
-            'peer_id' => (int) $peer_id,
-            'type'    => 'doc',
-        ]
-    );
+    $file = $pdf['path'];
+    $source = $pdf['source'];
+    $temporary = !empty($pdf['temporary']);
 
-    if (is_wp_error($upload_server)) {
-        return $upload_server;
+    $result = (function () use ($peer_id, $file) {
+
+        // Получаем адрес загрузки документа.
+        $upload_server = pmr_messenger_vk_api(
+            'docs.getMessagesUploadServer',
+            [
+                'peer_id' => (int) $peer_id,
+                'type'    => 'doc',
+            ]
+        );
+
+        if (is_wp_error($upload_server)) {
+            return $upload_server;
+        }
+
+        if (empty($upload_server['upload_url'])) {
+            return new WP_Error(
+                'vk_upload_url_missing',
+                'VK не вернул адрес загрузки документа.'
+            );
+        }
+
+        // Загружаем PDF.
+        $upload = pmr_messenger_upload_file(
+            $upload_server['upload_url'],
+            'file',
+            $file
+        );
+
+        if (is_wp_error($upload)) {
+            return $upload;
+        }
+
+        if (empty($upload['file'])) {
+            return new WP_Error(
+                'vk_upload_file_missing',
+                'VK не подтвердил загрузку документа.'
+            );
+        }
+
+        // Сохраняем документ в VK.
+        $saved = pmr_messenger_vk_api(
+            'docs.save',
+            [
+                'file'  => $upload['file'],
+                'title' => 'Прайс-лист PODBERIMUZYKU.RU',
+            ]
+        );
+
+        if (is_wp_error($saved)) {
+            return $saved;
+        }
+
+        // Получаем данные сохранённого документа.
+        if (
+            isset($saved['doc']) &&
+            is_array($saved['doc'])
+        ) {
+            $document = $saved['doc'];
+
+        } elseif (
+            isset($saved[0]) &&
+            is_array($saved[0])
+        ) {
+            $document = $saved[0];
+
+        } else {
+            $document = [];
+        }
+
+        if (
+            empty($document['owner_id']) ||
+            empty($document['id'])
+        ) {
+            return new WP_Error(
+                'vk_document_save_failed',
+                'VK не вернул идентификатор документа.'
+            );
+        }
+
+        $attachment = 'doc'
+            . $document['owner_id']
+            . '_'
+            . $document['id'];
+
+        // Отправляем документ пользователю.
+        $sent = pmr_messenger_vk_api(
+            'messages.send',
+            [
+                'peer_id'    => (int) $peer_id,
+                'random_id'  => random_int(1, 2147483647),
+                'message'    => 'Прайс-лист проекта PODBERIMUZYKU.RU находится во вложении.',
+                'attachment' => $attachment,
+            ]
+        );
+
+        if (is_wp_error($sent)) {
+            return $sent;
+        }
+
+        return true;
+
+    })();
+
+    // Временный резервный файл удаляется после отправки
+    // независимо от результата операции.
+    if ($temporary && is_file($file)) {
+        @unlink($file);
     }
 
-    if (empty($upload_server['upload_url'])) {
+    if (is_wp_error($result)) {
+
+        $data = $result->get_error_data();
+
+        if (!is_array($data)) {
+            $data = [];
+        }
+
+        $data['pdf_source'] = $source;
+
         return new WP_Error(
-            'vk_upload_url_missing',
-            'VK не вернул адрес загрузки документа.'
+            $result->get_error_code(),
+            $result->get_error_message(),
+            $data
         );
     }
 
-    // 2. Загружаем PDF.
-    $upload = pmr_messenger_upload_file(
-        $upload_server['upload_url'],
-        'file',
-        $file
-    );
-
-    if (is_wp_error($upload)) {
-        return $upload;
-    }
-
-    if (empty($upload['file'])) {
-        return new WP_Error(
-            'vk_upload_file_missing',
-            'VK не подтвердил загрузку документа.'
-        );
-    }
-
-    // 3. Сохраняем документ в VK.
-    $saved = pmr_messenger_vk_api(
-        'docs.save',
-        [
-            'file'  => $upload['file'],
-            'title' => 'Прайс-лист PODBERIMUZYKU.RU',
-        ]
-    );
-
-    if (is_wp_error($saved)) {
-        return $saved;
-    }
-
-    if (empty($saved[0]['owner_id']) || empty($saved[0]['id'])) {
-        return new WP_Error(
-            'vk_document_save_failed',
-            'VK не вернул идентификатор документа.'
-        );
-    }
-
-    $attachment = 'doc'
-        . $saved[0]['owner_id']
-        . '_'
-        . $saved[0]['id'];
-
-    // 4. Отправляем документ в личные сообщения.
-    $sent = pmr_messenger_vk_api(
-        'messages.send',
-        [
-            'peer_id'      => (int) $peer_id,
-            'random_id'    => random_int(1, 2147483647),
-            'message'      => 'Прайс-лист проекта PODBERIMUZYKU.RU находится во вложении.',
-            'attachment'   => $attachment,
-        ]
-    );
-
-    if (is_wp_error($sent)) {
-        return $sent;
-    }
+    pmr_messenger_log('vk_pdf_delivery_source', [
+        'result' => 'sent',
+        'source' => $source,
+    ]);
 
     return true;
 }
@@ -569,7 +819,10 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
     }
 
     // Проверяем сообщество.
-    if ((int) ($data['group_id'] ?? 0) !== (int) PMR_VK_GROUP_ID) {
+    if (
+        (int) ($data['group_id'] ?? 0) !==
+        (int) PMR_VK_GROUP_ID
+    ) {
         return new WP_REST_Response('Forbidden', 403);
     }
 
@@ -620,7 +873,11 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
     $out = (int) ($message['out'] ?? 0);
     $text = (string) ($message['text'] ?? '');
 
-    if ($from_id <= 0 || $peer_id <= 0 || $out !== 0) {
+    if (
+        $from_id <= 0 ||
+        $peer_id <= 0 ||
+        $out !== 0
+    ) {
         return new WP_REST_Response('ok', 200);
     }
 
@@ -640,6 +897,7 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
     }
 
     if (!pmr_messenger_rate_limit('vk', $from_id)) {
+
         pmr_messenger_log('vk_rate_limited', [
             'result' => 'rejected',
         ]);
@@ -686,7 +944,9 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
                 'content_type',
                 'response_excerpt',
                 'json_error',
+                'pdf_source',
             ] as $diagnostic_key) {
+
                 if (array_key_exists($diagnostic_key, $error_data)) {
                     $log_data[$diagnostic_key] =
                         $error_data[$diagnostic_key];
@@ -752,9 +1012,15 @@ function pmr_messenger_telegram_api($method, $params = []) {
         return $response;
     }
 
-    $body = json_decode(wp_remote_retrieve_body($response), true);
+    $body = json_decode(
+        wp_remote_retrieve_body($response),
+        true
+    );
 
-    if (!is_array($body) || empty($body['ok'])) {
+    if (
+        !is_array($body) ||
+        empty($body['ok'])
+    ) {
         return new WP_Error(
             'telegram_api_error',
             $body['description'] ?? 'Ошибка Telegram API.'
@@ -793,14 +1059,6 @@ function pmr_messenger_telegram_send_pdf($chat_id) {
         $file
     );
 
-    /*
-     * Для Telegram при multipart-запросе
-     * chat_id также должен передаваться.
-     *
-     * Отправка выполняется отдельной функцией ниже,
-     * поскольку загрузчику нужны дополнительные поля.
-     */
-
     return $response;
 }
 
@@ -810,7 +1068,10 @@ function pmr_messenger_telegram_send_pdf($chat_id) {
  */
 function pmr_messenger_telegram_upload_document($chat_id, $file) {
 
-    if (!function_exists('curl_init') || !function_exists('curl_file_create')) {
+    if (
+        !function_exists('curl_init') ||
+        !function_exists('curl_file_create')
+    ) {
         return new WP_Error(
             'curl_unavailable',
             'На сервере недоступно расширение PHP cURL.'
@@ -849,7 +1110,11 @@ function pmr_messenger_telegram_upload_document($chat_id, $file) {
 
     curl_close($curl);
 
-    if ($response === false || $http_code < 200 || $http_code >= 300) {
+    if (
+        $response === false ||
+        $http_code < 200 ||
+        $http_code >= 300
+    ) {
         return new WP_Error(
             'telegram_upload_failed',
             'Не удалось загрузить документ в Telegram.',
@@ -862,7 +1127,10 @@ function pmr_messenger_telegram_upload_document($chat_id, $file) {
 
     $body = json_decode($response, true);
 
-    if (!is_array($body) || empty($body['ok'])) {
+    if (
+        !is_array($body) ||
+        empty($body['ok'])
+    ) {
         return new WP_Error(
             'telegram_api_error',
             $body['description'] ?? 'Telegram не принял документ.'
@@ -949,6 +1217,7 @@ function pmr_messenger_telegram_callback(WP_REST_Request $request) {
     }
 
     if (!pmr_messenger_rate_limit('telegram', $from_id)) {
+
         pmr_messenger_log('telegram_rate_limited', [
             'result' => 'rejected',
         ]);
@@ -963,6 +1232,7 @@ function pmr_messenger_telegram_callback(WP_REST_Request $request) {
     $file = pmr_messenger_get_pdf();
 
     if (is_wp_error($file)) {
+
         pmr_messenger_log('telegram_document_send_error', [
             'result' => 'error',
             'code'   => $file->get_error_code(),
@@ -978,6 +1248,7 @@ function pmr_messenger_telegram_callback(WP_REST_Request $request) {
     );
 
     if (is_wp_error($result)) {
+
         pmr_messenger_log('telegram_document_send_error', [
             'result' => 'error',
             'code'   => $result->get_error_code(),
