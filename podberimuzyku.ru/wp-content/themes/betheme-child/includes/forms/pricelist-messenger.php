@@ -1,4 +1,3 @@
-
 <?php
 /**
  * Выдача PDF-прайса через ВКонтакте и Telegram.
@@ -240,7 +239,7 @@ function pmr_messenger_vk_api($method, $params = []) {
     ]);
 
     $params['access_token'] = PMR_VK_ACCESS_TOKEN;
-    $params['v'] = '5.199';
+    $params['v'] = '5.131';
 
     $response = wp_remote_post(
         'https://api.vk.com/method/' . $method,
@@ -396,18 +395,37 @@ function pmr_messenger_upload_file($url, $field_name, $file_path) {
     ]);
 
     $response = curl_exec($curl);
-    $http_code = curl_getinfo($curl, CURLINFO_HTTP_CODE);
-    $error = curl_error($curl);
+    $http_code = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    $content_type = (string) curl_getinfo($curl, CURLINFO_CONTENT_TYPE);
+    $curl_error = curl_error($curl);
+    $curl_errno = curl_errno($curl);
 
     curl_close($curl);
+
+    // Сохраняем короткий фрагмент ответа для диагностики.
+    // URL загрузки и токены в журнал не записываются.
+    $response_excerpt = '';
+
+    if (is_string($response) && $response !== '') {
+        $response_excerpt = substr($response, 0, 1000);
+        $response_excerpt = preg_replace(
+            '/[\x00-\x08\x0B\x0C\x0E-\x1F]/',
+            '',
+            $response_excerpt
+        );
+    }
 
     if ($response === false || $http_code < 200 || $http_code >= 300) {
         return new WP_Error(
             'file_upload_failed',
             'Ошибка загрузки файла.',
             [
-                'http_code' => $http_code,
-                'error'     => $error,
+                'stage'            => 'file_upload',
+                'http_code'        => $http_code,
+                'curl_errno'       => $curl_errno,
+                'curl_error'       => $curl_error,
+                'content_type'     => $content_type,
+                'response_excerpt' => $response_excerpt,
             ]
         );
     }
@@ -417,7 +435,14 @@ function pmr_messenger_upload_file($url, $field_name, $file_path) {
     if (!is_array($decoded)) {
         return new WP_Error(
             'file_upload_invalid_response',
-            'Сервер загрузки вернул некорректный ответ.'
+            'Сервер загрузки вернул некорректный ответ.',
+            [
+                'stage'            => 'file_upload_response',
+                'http_code'        => $http_code,
+                'content_type'     => $content_type,
+                'response_excerpt' => $response_excerpt,
+                'json_error'       => json_last_error_msg(),
+            ]
         );
     }
 
@@ -651,6 +676,21 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
             if (isset($error_data['vk_error_code'])) {
                 $log_data['vk_error_code'] =
                     $error_data['vk_error_code'];
+            }
+
+            // Диагностика передачи PDF на сервер VK.
+            foreach ([
+                'http_code',
+                'curl_errno',
+                'curl_error',
+                'content_type',
+                'response_excerpt',
+                'json_error',
+            ] as $diagnostic_key) {
+                if (array_key_exists($diagnostic_key, $error_data)) {
+                    $log_data[$diagnostic_key] =
+                        $error_data[$diagnostic_key];
+                }
             }
         }
 
