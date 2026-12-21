@@ -311,7 +311,7 @@ function pmr_messenger_get_vk_pdf() {
 
         return new WP_Error(
             'vk_pdf_temp_write_failed',
-            'Не удалось сохранить резервный PDF.'
+            'Не удалось сохранить временный PDF-файл.'
         );
     }
 
@@ -332,6 +332,9 @@ function pmr_messenger_get_vk_pdf() {
 }
 
 
+/**
+ * Нормализация текста команды.
+ */
 function pmr_messenger_normalize_command($text) {
 
     $text = trim((string) $text);
@@ -342,22 +345,394 @@ function pmr_messenger_normalize_command($text) {
         $text = strtoupper($text);
     }
 
-    return $text;
+    return str_replace('Ё', 'Е', $text);
 }
 
 
+/**
+ * Проверяет, относится ли сообщение к запросу прайс-листа.
+ *
+ * Одна функция применяется для VK и Telegram.
+ *
+ * Учитывает:
+ * - прямые запросы прайса;
+ * - вопросы о цене и стоимости;
+ * - вопросы о тарифах, расценках и оплате;
+ * - покупку, заказ и создание музыки;
+ * - основные спортивные направления проекта.
+ */
 function pmr_messenger_is_price_command($text) {
 
-    $text = pmr_messenger_normalize_command($text);
+    $raw_text = trim((string) $text);
 
-    return in_array($text, [
-        'ПРАЙС',
-        '/PRICE',
-        '/PRICE@PMPRICELISTBOT',
-    ], true);
+    if ($raw_text === '') {
+        return false;
+    }
+
+    $text = pmr_messenger_normalize_command($raw_text);
+
+    /*
+     * Команды Telegram.
+     */
+    if (
+        preg_match(
+            '~^/PRICE(?:@PMPRICELISTBOT)?(?:\s|$)~i',
+            $text
+        )
+    ) {
+        return true;
+    }
+
+    /*
+     * Подготовка обычного текста.
+     */
+    if (function_exists('mb_strtolower')) {
+        $normalized = mb_strtolower($raw_text, 'UTF-8');
+    } else {
+        $normalized = strtolower($raw_text);
+    }
+
+    $normalized = str_replace('ё', 'е', $normalized);
+
+    $normalized = preg_replace(
+        '/[^\p{L}\p{N}]+/u',
+        ' ',
+        $normalized
+    );
+
+    $normalized = preg_replace(
+        '/\s+/u',
+        ' ',
+        $normalized
+    );
+
+    $normalized = trim($normalized);
+
+    if ($normalized === '') {
+        return false;
+    }
+
+    /*
+     * Прямые обозначения прайс-листа.
+     */
+    $direct_phrases = [
+        'прайс',
+        'прайс лист',
+        'прайслист',
+        'прайс на услуги',
+        'прайс на музыку',
+        'прайс на создание музыки',
+        'пришлите прайс',
+        'отправьте прайс',
+        'можно прайс',
+        'нужен прайс',
+        'дайте прайс',
+        'получить прайс',
+        'хочу прайс',
+        'покажите прайс',
+        'ознакомиться с прайсом',
+    ];
+
+    foreach ($direct_phrases as $phrase) {
+
+        if (
+            $normalized === $phrase ||
+            strpos($normalized, $phrase . ' ') === 0 ||
+            strpos($normalized, ' ' . $phrase . ' ') !== false ||
+            substr($normalized, -strlen(' ' . $phrase)) === ' ' . $phrase
+        ) {
+            return true;
+        }
+    }
+
+    /*
+     * Слова, прямо указывающие на вопрос о цене.
+     * Основы слов позволяют учитывать окончания и падежи.
+     */
+    $price_stems = [
+        'стоимост',
+        'цен',
+        'расценк',
+        'тариф',
+        'оплат',
+        'плат',
+        'бесплат',
+        'бюджет',
+        'смет',
+        'рубл',
+        'сколько',
+        'почем',
+        'дорого',
+        'дешев',
+    ];
+
+    $has_price_term = false;
+
+    foreach ($price_stems as $stem) {
+
+        if (strpos($normalized, $stem) !== false) {
+            $has_price_term = true;
+            break;
+        }
+    }
+
+    /*
+     * Частые разговорные формулировки.
+     */
+    $price_patterns = [
+        '/\bсколько\s+(?:это\s+)?стоит\b/u',
+        '/\bсколько\s+будет\s+стоить\b/u',
+        '/\bсколько\s+обойд\p{L}*/u',
+        '/\bво\s+сколько\s+обойд\p{L}*/u',
+        '/\bво\s+сколько\s+выйд\p{L}*/u',
+        '/\bкакая\s+стоимость\b/u',
+        '/\bкаков\p{L}*\s+стоимост\p{L}*/u',
+        '/\bкакая\s+цен\p{L}*/u',
+        '/\bкакие\s+цен\p{L}*/u',
+        '/\bчто\s+по\s+ценам\b/u',
+        '/\bчто\s+по\s+стоимости\b/u',
+        '/\bчто\s+по\s+расценкам\b/u',
+        '/\bсколько\s+нужно\s+заплатить\b/u',
+        '/\bсколько\s+надо\s+заплатить\b/u',
+        '/\bсколько\s+денег\b/u',
+        '/\bв\s+какую\s+сумму\b/u',
+        '/\bкакой\s+бюджет\b/u',
+        '/\bсколько\s+примерно\b/u',
+        '/\bсколько\s+берете\b/u',
+        '/\bсколько\s+вы\s+берете\b/u',
+        '/\bсколько\s+у\s+вас\s+стоит\b/u',
+    ];
+
+    $has_price_question = false;
+
+    foreach ($price_patterns as $pattern) {
+
+        if (preg_match($pattern, $normalized)) {
+            $has_price_question = true;
+            break;
+        }
+    }
+
+    /*
+     * Любой однозначный вопрос о цене или прайсе
+     * можно принять без дополнительного контекста.
+     */
+    if ($has_price_term || $has_price_question) {
+        return true;
+    }
+
+    /*
+     * Темы, связанные с музыкальными услугами.
+     */
+    $music_stems = [
+        'музык',
+        'муз',
+        'композиц',
+        'трек',
+        'фонограмм',
+        'мелоди',
+        'саундтрек',
+        'аранжиров',
+        'минусовк',
+        'сопровожд',
+        'песн',
+        'произведен',
+        'нарезк',
+        'монтаж',
+        'аудио',
+        'звук',
+    ];
+
+    $has_music_topic = false;
+
+    foreach ($music_stems as $stem) {
+
+        if (strpos($normalized, $stem) !== false) {
+            $has_music_topic = true;
+            break;
+        }
+    }
+
+    /*
+     * Спортивные направления проекта.
+     */
+    $sport_stems = [
+        'фигурн',
+        'фигурист',
+        'художественн',
+        'ритмическ',
+        'гимнаст',
+        'синхронн',
+        'артистическ',
+        'плаван',
+        'роликов',
+        'роллер',
+        'ролик',
+        'танцы на льду',
+        'танцах на льду',
+        'спортивн',
+        'спорт',
+        'акватик',
+        'конькобеж',
+        'ледов',
+        'льду',
+        'фк',
+        'хг',
+    ];
+
+    $has_sport_topic = false;
+
+    foreach ($sport_stems as $stem) {
+
+        if (strpos($normalized, $stem) !== false) {
+            $has_sport_topic = true;
+            break;
+        }
+    }
+
+    /*
+     * Намерение заказать, купить, создать или подобрать музыку.
+     */
+    $request_stems = [
+        'заказ',
+        'заказать',
+        'заказыва',
+        'заказат',
+        'куп',
+        'приобр',
+        'созда',
+        'сдела',
+        'делаете',
+        'изготов',
+        'подготов',
+        'напис',
+        'сочин',
+        'разработ',
+        'обработ',
+        'монтир',
+        'нарез',
+        'подобр',
+        'нужн',
+        'требу',
+        'ищу',
+        'ищем',
+        'хочу',
+        'хотим',
+        'хотел',
+        'хотела',
+        'интересует',
+        'интересуем',
+        'можно',
+        'можете',
+        'сможете',
+        'занимает',
+        'работаете',
+        'принимаете',
+        'предостав',
+        'подскаж',
+        'узнать',
+        'уточнить',
+        'рассчит',
+        'есть ли',
+        'требуется',
+    ];
+
+    $has_request_intent = false;
+
+    foreach ($request_stems as $stem) {
+
+        if (strpos($normalized, $stem) !== false) {
+            $has_request_intent = true;
+            break;
+        }
+    }
+
+    /*
+     * Заказ музыки для спорта:
+     *
+     * «Хочу заказать музыку для фигурного катания».
+     * «Нужна композиция для художественной гимнастики».
+     * «Можно сделать музыку для синхронного плавания».
+     * «Интересует музыкальное сопровождение для роликового спорта».
+     */
+    if (
+        $has_request_intent &&
+        ($has_music_topic || $has_sport_topic)
+    ) {
+        return true;
+    }
+
+    /*
+     * Отдельные формулировки запросов на музыкальные услуги,
+     * даже если спортивное направление не указано.
+     */
+    if (
+        $has_request_intent &&
+        $has_music_topic
+    ) {
+        return true;
+    }
+
+    /*
+     * Англоязычные запросы.
+     */
+    $english_price_patterns = [
+        '/\bprice\b/u',
+        '/\bcost\b/u',
+        '/\bhow\s+much\b/u',
+    ];
+
+    foreach ($english_price_patterns as $pattern) {
+
+        if (preg_match($pattern, $normalized)) {
+            return true;
+        }
+    }
+
+    $english_music = [
+        'music',
+        'track',
+        'soundtrack',
+        'composition',
+    ];
+
+    $english_request = [
+        'order',
+        'buy',
+        'purchase',
+        'create',
+        'make',
+        'need',
+        'looking for',
+    ];
+
+    $has_english_music = false;
+
+    foreach ($english_music as $word) {
+
+        if (strpos($normalized, $word) !== false) {
+            $has_english_music = true;
+            break;
+        }
+    }
+
+    if ($has_english_music) {
+
+        foreach ($english_request as $word) {
+
+            if (strpos($normalized, $word) !== false) {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 
+/**
+ * Ключ защиты от повторной обработки одного сообщения.
+ */
 function pmr_messenger_dedup_key($platform, $identifier) {
 
     return 'pmr_msg_' . md5($platform . '|' . $identifier);
@@ -378,6 +753,42 @@ function pmr_messenger_lock($platform, $identifier) {
 }
 
 
+/**
+ * Ключ отметки об уже выданном прайсе.
+ */
+function pmr_messenger_delivery_key($platform, $user_id) {
+
+    return 'pmr_price_sent_' . md5($platform . '|' . $user_id);
+}
+
+
+/**
+ * Проверяет, отправлялся ли прайс этому пользователю.
+ */
+function pmr_messenger_price_already_sent($platform, $user_id) {
+
+    return (bool) get_transient(
+        pmr_messenger_delivery_key($platform, $user_id)
+    );
+}
+
+
+/**
+ * Запоминает успешную отправку прайса на 24 часа.
+ */
+function pmr_messenger_mark_price_sent($platform, $user_id) {
+
+    set_transient(
+        pmr_messenger_delivery_key($platform, $user_id),
+        1,
+        DAY_IN_SECONDS
+    );
+}
+
+
+/**
+ * Ограничение частоты обращений.
+ */
 function pmr_messenger_rate_limit($platform, $user_id) {
 
     $key = 'pmr_rate_' . md5($platform . '|' . $user_id);
@@ -518,7 +929,6 @@ function pmr_messenger_vk_api($method, $params = []) {
             'VK не вернул ожидаемый результат.',
             [
                 'method' => $method,
-                'stage'  => 'response',
             ]
         );
     }
@@ -930,6 +1340,19 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
         return new WP_REST_Response('ok', 200);
     }
 
+    /*
+     * Не отправляем прайс повторно на уточнения
+     * после успешной выдачи в этом диалоге.
+     */
+    if (pmr_messenger_price_already_sent('vk', $from_id)) {
+
+        pmr_messenger_log('vk_price_already_sent', [
+            'result' => 'skipped',
+        ]);
+
+        return new WP_REST_Response('ok', 200);
+    }
+
     if (!pmr_messenger_rate_limit('vk', $from_id)) {
 
         pmr_messenger_log('vk_rate_limited', [
@@ -984,6 +1407,8 @@ function pmr_messenger_vk_callback(WP_REST_Request $request) {
 
         return new WP_REST_Response('ok', 200);
     }
+
+    pmr_messenger_mark_price_sent('vk', $from_id);
 
     pmr_messenger_log('vk_document_sent', [
         'result' => 'sent',
@@ -1217,6 +1642,16 @@ function pmr_messenger_telegram_upload_document($chat_id, $file) {
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_CONNECTTIMEOUT => 15,
         CURLOPT_TIMEOUT        => 60,
+
+        /*
+         * На сервере IPv4-соединение с Telegram API
+         * завершается тайм-аутом, IPv6 работает.
+         *
+         * Принудительно используем IPv6 только
+         * для отправки PDF-документа.
+         */
+        CURLOPT_IPRESOLVE      => CURL_IPRESOLVE_V6,
+
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_SSL_VERIFYHOST => 2,
     ]);
@@ -1372,7 +1807,8 @@ function pmr_messenger_telegram_callback(WP_REST_Request $request) {
     }
 
     /*
-     * Пока обрабатываем согласованную команду «Прайс».
+     * Обрабатываем запросы о прайсе, цене,
+     * стоимости, покупке и заказе музыки.
      */
     if (!pmr_messenger_is_price_command($text)) {
         return new WP_REST_Response('ok', 200);
@@ -1388,6 +1824,19 @@ function pmr_messenger_telegram_callback(WP_REST_Request $request) {
      * Защита от повторной обработки одного webhook.
      */
     if (!pmr_messenger_lock('telegram', $update_id)) {
+        return new WP_REST_Response('ok', 200);
+    }
+
+    /*
+     * Не отправляем прайс повторно на уточнения
+     * после успешной выдачи в этом диалоге.
+     */
+    if (pmr_messenger_price_already_sent('telegram', $from_id)) {
+
+        pmr_messenger_log('telegram_price_already_sent', [
+            'result' => 'skipped',
+        ]);
+
         return new WP_REST_Response('ok', 200);
     }
 
@@ -1455,6 +1904,12 @@ function pmr_messenger_telegram_callback(WP_REST_Request $request) {
 
         return new WP_REST_Response('ok', 200);
     }
+
+    /*
+     * Запоминаем успешную отправку.
+     * Повторные уточнения не вызовут повторную выдачу PDF.
+     */
+    pmr_messenger_mark_price_sent('telegram', $from_id);
 
     pmr_messenger_log('telegram_document_sent', [
         'result'    => 'sent',
