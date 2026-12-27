@@ -28,7 +28,7 @@ class YooMoneyNotificationController extends Controller
             'hostname' => gethostname(),
         ]);
 
-        $secret = env('YOOMONEY_NOTIFICATION_SECRET');
+        $secret = config('services.yoomoney.notification_secret');
 
         if (!$secret) {
             \Log::error('YOOMONEY NOTIFICATION REJECTED: SECRET MISSING');
