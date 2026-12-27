@@ -97,27 +97,24 @@ class SubscriptionPaymentController extends Controller
                 && $hasActiveSubscription
             ) {
                 /*
-                 * Тестовый тариф разрешён как исключение:
-                 * на него можно перейти при продлении из ЛК.
+                 * Правила перехода между тарифами.
+                 * Тестовый тариф недоступен для новых покупок,
+                 * но пользователи с прежней тестовой подпиской
+                 * могут перейти на обычный тариф.
                  */
                 $allowedTransitions = [
                     'start' => ['start', 'base', 'full'],
                     'base' => ['base', 'full'],
                     'full' => ['full'],
-                    'test' => ['test', 'start', 'base', 'full'],
+                    'test' => ['start', 'base', 'full'],
                 ];
 
-                $isTestRenewal = $plan->code === 'test';
-
                 if (
-                    !$isTestRenewal
-                    && (
-                        !isset($allowedTransitions[$currentPlanCode])
-                        || !in_array(
-                            $plan->code,
-                            $allowedTransitions[$currentPlanCode],
-                            true
-                        )
+                    !isset($allowedTransitions[$currentPlanCode])
+                    || !in_array(
+                        $plan->code,
+                        $allowedTransitions[$currentPlanCode],
+                        true
                     )
                 ) {
                     return [
@@ -214,7 +211,7 @@ class SubscriptionPaymentController extends Controller
             ]);
         }
 
-        $yoomoneyReceiver = env('YOOMONEY_RECEIVER');
+        $yoomoneyReceiver = config('services.yoomoney.receiver');
 
         if (!$yoomoneyReceiver) {
             abort(500, 'YOOMONEY_RECEIVER is not configured');
