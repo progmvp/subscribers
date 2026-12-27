@@ -47,7 +47,8 @@ class SubscriptionController extends Controller
 
         $plans = DB::table('plans')
             ->where('is_active', 1)
-            ->whereIn('code', ['test', 'start', 'base', 'full'])
+            //->whereIn('code', ['test', 'start', 'base', 'full'])
+            ->whereIn('code', ['start', 'base', 'full'])
             ->orderBy('id')
             ->get();
 
@@ -87,8 +88,8 @@ class SubscriptionController extends Controller
                 Rule::exists('plans', 'id')->where(function ($query) {
                     $query
                         ->where('is_active', 1)
-                        //->whereIn('code', ['start', 'base', 'full']);
-                        ->whereIn('code', ['test', 'start', 'base', 'full']);
+                        //->whereIn('code', ['test', 'start', 'base', 'full']);
+                        ->whereIn('code', ['start', 'base', 'full']);                        
                 }),
             ],
         ]);
@@ -100,8 +101,9 @@ class SubscriptionController extends Controller
         $plan = DB::table('plans')
             ->where('id', $planId)
             ->where('is_active', 1)
-            //->whereIn('code', ['start', 'base', 'full'])
-            ->whereIn('code', ['test', 'start', 'base', 'full'])
+            //->whereIn('code', ['test', 'start', 'base', 'full'])
+            ->whereIn('code', ['start', 'base', 'full'])
+
             ->first();
 
         if (!$plan) {
@@ -270,7 +272,7 @@ class SubscriptionController extends Controller
                 ]);
         }
 
-        $yoomoneyReceiver = env('YOOMONEY_RECEIVER');
+        $yoomoneyReceiver = config('services.yoomoney.receiver');
 
         if (!$yoomoneyReceiver) {
             abort(500, 'YOOMONEY_RECEIVER is not configured');
