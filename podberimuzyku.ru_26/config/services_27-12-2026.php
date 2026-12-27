@@ -1,5 +1,4 @@
 <?php
-
 return [
 
     /*
@@ -20,6 +19,18 @@ return [
         'key' => env('AWS_ACCESS_KEY_ID'),
         'secret' => env('AWS_SECRET_ACCESS_KEY'),
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
+    ],
+
+
+    /*
+    |--------------------------------------------------------------------------
+    | YooMoney
+    |--------------------------------------------------------------------------
+    */
+
+    'yoomoney' => [
+        'receiver' => env('YOOMONEY_RECEIVER'),
+        'notification_secret' => env('YOOMONEY_NOTIFICATION_SECRET'),
     ],
 
     'slack' => [
